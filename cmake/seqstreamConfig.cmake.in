@@ -1,0 +1,16 @@
+@PACKAGE_INIT@
+
+include(CMakeFindDependencyMacro)
+
+if(@SEQSTREAM_NEEDS_DEPENDENCIES@)
+    if(@SEQSTREAM_FLUIDSYNTH_PACKAGE@)
+        find_dependency(FluidSynth CONFIG)
+    else()
+        find_dependency(PkgConfig)
+        pkg_check_modules(FLUIDSYNTH REQUIRED IMPORTED_TARGET fluidsynth>=2.1)
+    endif()
+    find_dependency(openpsf CONFIG)
+endif()
+
+include("${CMAKE_CURRENT_LIST_DIR}/seqstreamTargets.cmake")
+check_required_components(seqstream)

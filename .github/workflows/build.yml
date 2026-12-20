@@ -1,0 +1,195 @@
+name: CI/CD
+
+on:
+  push:
+    branches: [ master ]
+  pull_request:
+    branches: [ master ]
+  create: null
+
+# Read-only token by default: only the release job can write to the repository
+permissions:
+  contents: read
+
+env:
+  # openpsf built by the jobs (branch, tag or commit of myst6re/openpsf)
+  OPENPSF_REF: master
+
+jobs:
+  windows_lib:
+    name: Library - Windows x86 (MSVC)
+    runs-on: windows-latest
+
+    env:
+      CMAKE_GENERATOR: Ninja
+      CMAKE_BUILD_TYPE: Release
+      VCPKG_TRIPLET: x86-windows-static
+      VCPKG_DEFAULT_BINARY_CACHE: ${{ github.workspace }}\vcpkg-cache
+
+    steps:
+    - uses: actions/checkout@v7
+      with:
+        fetch-depth: 0
+
+    - name: Get openpsf
+      uses: actions/checkout@v7
+      with:
+        repository: myst6re/openpsf
+        ref: ${{ env.OPENPSF_REF }}
+        path: openpsf-src
+
+    - name: Env Script (Windows)
+      uses: ilammy/msvc-dev-cmd@v1.13.0
+      with:
+        arch: x86
+
+    # FluidSynth from the vcpkg of the runner, static with the static MSVC runtime
+    - name: Find the vcpkg version
+      id: vcpkg
+      shell: bash
+      run: echo "commit=$(git -C "$VCPKG_INSTALLATION_ROOT" rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+    - name: Restore the vcpkg binary cache
+      uses: actions/cache@v5
+      with:
+        path: vcpkg-cache
+        key: vcpkg-${{ env.VCPKG_TRIPLET }}-fluidsynth-${{ steps.vcpkg.outputs.commit }}
+
+    - name: Install FluidSynth
+      shell: bash
+      run: |
+        mkdir -p vcpkg-cache
+        "$VCPKG_INSTALLATION_ROOT/vcpkg" install "fluidsynth:${VCPKG_TRIPLET}"
+
+    # zlib built into openpsf: nothing to find again in seqstream
+    - name: Build openpsf
+      run: |
+        cmake -S openpsf-src -B build-openpsf -DPSFLIB_EXTERNAL_ZLIB=OFF -DUSE_STATIC_MSVC_RUNTIME=ON
+        cmake --build build-openpsf -j3
+        cmake --install build-openpsf --prefix openpsf-prefix
+
+    - name: Build
+      shell: bash
+      run: |
+        cmake -B build --preset=release-config \
+          -DCMAKE_TOOLCHAIN_FILE="$VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake" \
+          -DVCPKG_TARGET_TRIPLET="$VCPKG_TRIPLET" \
+          -DCMAKE_PREFIX_PATH="$(cygpath -m "$PWD/openpsf-prefix")"
+        cmake --build build -j3
+        cmake --install build --prefix install
+        mkdir -p install/bin
+        cp build/seqstream_render.exe install/bin/
+
+    - name: Check the tool
+      shell: pwsh
+      run: |
+        # Usage, exit code 2
+        $usage = & build\seqstream_render.exe 2>&1 | Out-String
+        $status = $LASTEXITCODE
+        Write-Output $usage
+        if ($status -ne 2 -or $usage -notmatch "usage: seqstream_render") {
+          Write-Output "::error::seqstream_render does not start"
+          exit 1
+        }
+        # No DLL to ship besides the system ones
+        $dlls = dumpbin /nologo /dependents build\seqstream_render.exe | Out-String
+        Write-Output $dlls
+        if ($dlls -match "(?i)(fluidsynth|zlib|msvcp|vcruntime)[^\s]*\.dll") {
+          Write-Output "::error::seqstream_render.exe depends on a DLL to ship"
+          exit 1
+        }
+
+    - name: Create zip
+      shell: bash
+      working-directory: ./install
+      run: |
+        SEQSTREAM_VERSION=$(grep '^CMAKE_PROJECT_VERSION:STATIC=' ../build/CMakeCache.txt | cut -d= -f2)
+        7z a "../seqstream-${SEQSTREAM_VERSION}-Release_x86.zip" .
+
+    - name: Upload
+      uses: actions/upload-artifact@v7.0.2
+      with:
+        name: artifact-seqstream-release-x86
+        path: ${{ github.workspace }}/seqstream-*.zip
+
+  linux_lib:
+    name: Library - Linux x86_64 (GCC)
+    runs-on: ubuntu-24.04
+
+    steps:
+    - uses: actions/checkout@v7
+
+    - name: Get openpsf
+      uses: actions/checkout@v7
+      with:
+        repository: myst6re/openpsf
+        ref: ${{ env.OPENPSF_REF }}
+        path: openpsf-src
+
+    - name: Install dependencies
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y --no-install-recommends \
+          ninja-build pkg-config zlib1g-dev libfluidsynth-dev fluidsynth
+
+    - name: Build openpsf
+      run: |
+        cmake -S openpsf-src -B build-openpsf -G Ninja -DCMAKE_BUILD_TYPE=Release -DPSFLIB_EXTERNAL_ZLIB=ON
+        cmake --build build-openpsf -j4
+        cmake --install build-openpsf --prefix "$PWD/openpsf-prefix"
+
+    - name: Build
+      run: |
+        cmake -B build --preset=release-config -DCMAKE_PREFIX_PATH="$PWD/openpsf-prefix"
+        cmake --build build -j4
+        cmake --install build --prefix install
+        mkdir -p install/bin
+        cp build/seqstream_render install/bin/
+
+    - name: Check the tool
+      run: |
+        set +e
+        build/seqstream_render > usage.txt 2>&1
+        status=$?
+        set -e
+        cat usage.txt
+        test $status -eq 2 && grep -q "usage: seqstream_render" usage.txt
+        ldd build/seqstream_render
+
+    - name: Create archive
+      run: |
+        SEQSTREAM_VERSION=$(grep '^CMAKE_PROJECT_VERSION:STATIC=' build/CMakeCache.txt | cut -d= -f2)
+        tar -C install -czf "seqstream-${SEQSTREAM_VERSION}-Release_linux-x86_64.tar.gz" .
+
+    - name: Upload
+      uses: actions/upload-artifact@v7.0.2
+      with:
+        name: artifact-seqstream-release-linux-x86_64
+        path: seqstream-*.tar.gz
+
+  release:
+    name: Publish the release
+    if: github.event_name == 'create' && github.event.ref_type == 'tag'
+    needs: [ windows_lib, linux_lib ]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+
+    steps:
+    - name: Download the artifacts
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      with:
+        pattern: artifact-*
+        path: dist
+        merge-multiple: true
+
+    - name: Deploy Package
+      uses: crowbarmaster/GH-Automatic-Releases@d01f8167e06547c06e2a94267e378e7ca513e3ec # v1.6.0
+      with:
+        repo_token: "${{ secrets.GITHUB_TOKEN }}"
+        automatic_release_tag: ${{ github.event.ref }}
+        prerelease: false
+        generate_notes: true
+        title: ${{ github.event.ref }}
+        files: |
+          dist/*

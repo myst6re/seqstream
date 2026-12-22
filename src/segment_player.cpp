@@ -35,48 +35,50 @@ const size_t TAIL_BLOCK = 512;
 const float SILENCE = 1e-4f; // -80 dBFS
 // Sample counts are rounded up, tolerating the drift of sums done in different orders
 const double FRAME_EPSILON = 1e-4;
+const double TEMPO_MIN = 1.0 / 128.0, TEMPO_MAX = 8.0;
+const int TEMPO_STEPS_PER_SECOND = 100; // during a transition
 
 } // namespace
 
-bool SegmentPlayer::open(Segment segment, const std::vector<const dls::Collection *> &banks,
-                         const dls::Collection *default_bank, const dls::Collection *gm,
-                         const PlayerConfig &config, std::string &error)
+bool SegmentPlayer::open(Segment segment, const std::vector<Source> &references,
+                         const std::vector<Source> &banks, const PlayerConfig &config,
+                         std::string &error)
 {
     m_segment = std::move(segment);
     m_config = config;
 
     // Instruments of the bands: their collection (or the default one), then the GM one
-    m_band_instruments.assign(m_segment.bands.size(), { nullptr, nullptr });
+    m_band_instruments.assign(m_segment.bands.size(), Patch());
     for (size_t i = 0; i < m_segment.bands.size(); ++i) {
         const Segment::BandInstrument &b = m_segment.bands[i];
         if (!(b.flags & Segment::BandInstrument::HAS_PATCH)) {
             continue;
         }
-        const dls::Collection *collection = default_bank;
-        if (b.reference >= 0 && size_t(b.reference) < banks.size()
-            && banks[size_t(b.reference)] != nullptr) {
-            collection = banks[size_t(b.reference)];
+        // The collection of the band, then the banks, each once
+        std::vector<Source> sources;
+        if (b.reference >= 0 && size_t(b.reference) < references.size()
+            && references[size_t(b.reference)]) {
+            sources.push_back(references[size_t(b.reference)]);
         }
-        if (collection == nullptr) {
-            collection = gm;
+        for (const Source &bank : banks) {
+            if (bank && std::find(sources.begin(), sources.end(), bank) == sources.end()) {
+                sources.push_back(bank);
+            }
         }
-        const dls::Instrument *ins = collection != nullptr
-                ? collection->find(b.msb(), b.lsb(), b.program(), b.drum())
-                : nullptr;
-        if (ins == nullptr && gm != nullptr && collection != gm) {
-            collection = gm;
-            ins = collection->find(b.msb(), b.lsb(), b.program(), b.drum());
+        Patch patch;
+        for (size_t s = 0; s < sources.size() && !patch; ++s) {
+            patch = find_patch(sources[s], b.msb(), b.lsb(), b.program(), b.drum());
         }
-        // A GS or XG variation missing from the collection: its GM instrument
-        if (ins == nullptr && collection != nullptr && (b.msb() || b.lsb())) {
-            ins = collection->find(0, 0, b.program(), b.drum());
+        // A GS or XG variation missing everywhere: its GM instrument
+        for (size_t s = 0; s < sources.size() && !patch && (b.msb() || b.lsb()); ++s) {
+            patch = find_patch(sources[s], 0, 0, b.program(), b.drum());
         }
-        // A drum kit missing: the standard kit
-        if (ins == nullptr && collection != nullptr && b.drum()) {
-            ins = collection->find(0, 0, 0, true);
+        // A drum kit missing everywhere: the standard kit
+        for (size_t s = 0; s < sources.size() && !patch && b.drum(); ++s) {
+            patch = find_patch(sources[s], 0, 0, 0, true);
         }
-        if (ins != nullptr) {
-            m_band_instruments[i] = { collection, ins };
+        if (patch) {
+            m_band_instruments[i] = patch;
         }
     }
     if (!build_synth(error)) {
@@ -150,9 +152,8 @@ bool SegmentPlayer::build_synth(std::string &error)
     }
     m_band_slots.assign(m_band_instruments.size(), -1);
     for (size_t i = 0; i < m_band_instruments.size(); ++i) {
-        if (m_band_instruments[i].second != nullptr) {
-            m_band_slots[i] = m_synth->add_instrument(m_band_instruments[i].first,
-                                                      m_band_instruments[i].second);
+        if (m_band_instruments[i]) {
+            m_band_slots[i] = m_synth->add_instrument(m_band_instruments[i]);
         }
     }
     return true;
@@ -180,10 +181,58 @@ bool SegmentPlayer::restart()
     m_tempo_next = 0;
     std::fill(std::begin(m_transpose), std::end(m_transpose), 0);
     m_offs = decltype(m_offs)();
-    m_samples_per_tick = m_config.sample_rate * 60.0 / (tempo_at(0) * m_segment.ppq);
+    m_tempo = m_tempo_to;
+    m_tempo_start = -1;
+    set_bpm(tempo_at(0));
     m_idle_jumps = 0;
     m_tail_start = -1;
     return true;
+}
+
+bool SegmentPlayer::set_tempo(double ratio, int transition_ms)
+{
+    // Written this way to refuse NaN
+    if (!(ratio >= TEMPO_MIN && ratio <= TEMPO_MAX) || transition_ms < 0) {
+        return false;
+    }
+    m_tempo_from = m_tempo;
+    m_tempo_to = ratio;
+    m_tempo_frames = int64_t(transition_ms) * m_config.sample_rate / 1000;
+    m_tempo_start = m_rendered;
+    m_tempo_step = m_rendered;
+    update_tempo();
+    return true;
+}
+
+void SegmentPlayer::set_bpm(double bpm)
+{
+    m_bpm = bpm;
+    m_samples_per_tick = m_config.sample_rate * 60.0 / (bpm * m_segment.ppq) / m_tempo;
+}
+
+// Steps of the transition due now
+void SegmentPlayer::update_tempo()
+{
+    if (m_tempo_start < 0 || m_rendered < m_tempo_step) {
+        return;
+    }
+    const int64_t elapsed = m_rendered - m_tempo_start;
+    if (elapsed >= m_tempo_frames) {
+        m_tempo = m_tempo_to;
+        m_tempo_start = -1;
+    } else {
+        m_tempo = m_tempo_from
+                + (m_tempo_to - m_tempo_from) * double(elapsed) / double(m_tempo_frames);
+        const int64_t step = std::max(m_config.sample_rate / TEMPO_STEPS_PER_SECOND, 1);
+        m_tempo_step = std::min(m_rendered + step, m_tempo_start + m_tempo_frames);
+    }
+    set_bpm(m_bpm);
+}
+
+// Frames to render before the next step of the transition, at most frames
+int64_t SegmentPlayer::until_tempo_step(int64_t frames) const
+{
+    return m_tempo_start < 0 ? frames : std::min(frames, m_tempo_step - m_rendered);
 }
 
 void SegmentPlayer::fire(const Segment::Event &e)
@@ -264,9 +313,9 @@ size_t SegmentPlayer::render(float *buffer, size_t frames)
         const double bound = m_finishing ? m_segment.length : m_segment.effective_loop_end();
 
         // Everything due now
+        update_tempo();
         while (m_tempo_next < tempos.size() && tempos[m_tempo_next].time <= m_pos + EPSILON) {
-            m_samples_per_tick =
-                    m_config.sample_rate * 60.0 / (tempos[m_tempo_next].bpm * m_segment.ppq);
+            set_bpm(tempos[m_tempo_next].bpm);
             ++m_tempo_next;
         }
         while (m_next < events.size() && events[m_next].time <= m_pos + EPSILON
@@ -303,8 +352,7 @@ size_t SegmentPlayer::render(float *buffer, size_t frames)
                                                     return t < e.time;
                                                 })
                                - tempos.begin());
-                m_samples_per_tick = m_config.sample_rate * 60.0
-                        / (tempo_at(m_segment.loop_start) * m_segment.ppq);
+                set_bpm(tempo_at(m_segment.loop_start));
                 ++m_loops_done;
                 // A loop shorter than a sample, repeated forever, would never give back control
                 ++m_idle_jumps;
@@ -334,8 +382,9 @@ size_t SegmentPlayer::render(float *buffer, size_t frames)
 
         const double target = m_spos + dt * m_samples_per_tick;
         const int64_t target_frame = int64_t(std::ceil(target - FRAME_EPSILON));
-        const size_t count = size_t(std::min<int64_t>(
-                std::max<int64_t>(target_frame - m_rendered, 0), int64_t(frames - out)));
+        const size_t count =
+                size_t(std::min<int64_t>(std::max<int64_t>(target_frame - m_rendered, 0),
+                                         until_tempo_step(int64_t(frames - out))));
         const size_t done = count ? render_synth(buffer + out * 2, count) : 0;
         out += done;
         if (m_ended) {
@@ -366,6 +415,7 @@ size_t SegmentPlayer::render_tail(float *buffer, size_t frames)
     const int64_t tail_max = int64_t(TAIL_SECONDS_MAX * m_config.sample_rate);
     size_t out = 0;
     while (out < frames && !m_ended) {
+        update_tempo();
         while (!m_offs.empty() && m_offs.top().clock <= m_clock + EPSILON) {
             m_synth->note_off(m_offs.top().channel, m_offs.top().key);
             m_offs.pop();
@@ -375,7 +425,8 @@ size_t SegmentPlayer::render_tail(float *buffer, size_t frames)
             m_ended = true;
             break;
         }
-        int64_t count = std::min<int64_t>({ int64_t(frames - out), int64_t(TAIL_BLOCK), left });
+        int64_t count = until_tempo_step(
+                std::min<int64_t>({ int64_t(frames - out), int64_t(TAIL_BLOCK), left }));
         if (!m_offs.empty()) {
             const double target = m_spos + (m_offs.top().clock - m_clock) * m_samples_per_tick;
             const int64_t to_off = int64_t(std::ceil(target - FRAME_EPSILON)) - m_rendered;

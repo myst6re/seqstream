@@ -181,6 +181,67 @@ void apply_articulation(fluid_voice_t *voice, fluid_mod_t *mod,
     }
 }
 
+/* Value of a SoundFont generator for FluidSynth: it plays the attenuation of the files at 0.4,
+   as the EMU synths */
+float sf2_gen_value(const sf2::Generator &g)
+{
+    return g.type == GEN_ATTENUATION ? g.amount * 0.4f : float(g.amount);
+}
+
+// SoundFont 2.04, 8.5: generators that a preset zone does not change
+bool preset_additive(uint16_t type)
+{
+    switch (type) {
+    case GEN_STARTADDROFS:
+    case GEN_ENDADDROFS:
+    case GEN_STARTLOOPADDROFS:
+    case GEN_ENDLOOPADDROFS:
+    case GEN_STARTADDRCOARSEOFS:
+    case GEN_ENDADDRCOARSEOFS:
+    case GEN_STARTLOOPADDRCOARSEOFS:
+    case GEN_KEYNUM:
+    case GEN_VELOCITY:
+    case GEN_ENDLOOPADDRCOARSEOFS:
+    case GEN_SAMPLEMODE:
+    case GEN_EXCLUSIVECLASS:
+    case GEN_OVERRIDEROOTKEY:
+        return false;
+    default:
+        return type < sf2::GEN_COUNT;
+    }
+}
+
+// Source operator of a file (SoundFont 2.04, 8.2) to FluidSynth flags, false if unsupported
+bool source_flags(uint16_t source, int &index, int &flags)
+{
+    const unsigned type = source >> 10;
+    if (type > 3) {
+        return false;
+    }
+    index = source & 0x7f;
+    flags = (source & 0x80 ? FLUID_MOD_CC : FLUID_MOD_GC)
+            | (source & 0x100 ? FLUID_MOD_NEGATIVE : FLUID_MOD_POSITIVE)
+            | (source & 0x200 ? FLUID_MOD_BIPOLAR : FLUID_MOD_UNIPOLAR) | int(type << 2);
+    // Linked modulators are not supported
+    return !(!(source & 0x80) && index == 127);
+}
+
+// FluidSynth checks the sources (invalid CC numbers among them) and ignores the bad ones
+void add_sf2_mod(fluid_voice_t *voice, fluid_mod_t *mod, const sf2::Modulator &m, int mode)
+{
+    int index1 = 0, flags1 = 0, index2 = 0, flags2 = 0;
+    if (m.transform != 0 || m.destination >= sf2::GEN_COUNT
+        || !source_flags(m.source, index1, flags1)
+        || !source_flags(m.amount_source, index2, flags2)) {
+        return;
+    }
+    fluid_mod_set_source1(mod, index1, flags1);
+    fluid_mod_set_source2(mod, index2, flags2);
+    fluid_mod_set_dest(mod, m.destination);
+    fluid_mod_set_amount(mod, m.amount);
+    fluid_voice_add_mod(voice, mod, mode);
+}
+
 } // namespace
 
 Synth::~Synth()
@@ -302,6 +363,10 @@ int Synth::free_sfont(fluid_sfont_t *sfont)
         delete_fluid_sample(s.second);
     }
     self->m_samples.clear();
+    for (auto &s : self->m_sf2_samples) {
+        delete_fluid_sample(s.second);
+    }
+    self->m_sf2_samples.clear();
     delete_fluid_sfont(sfont);
     self->m_sfont = nullptr;
     return 0;
@@ -313,8 +378,13 @@ int Synth::preset_note_on(fluid_preset_t *preset, fluid_synth_t *, int channel, 
     // Called by FluidSynth: no exception may go through its C code
     try {
         const Slot &slot = *static_cast<const Slot *>(fluid_preset_get_data(preset));
-        const bool velocity_ranges = slot.collection->velocity_ranges;
-        for (const dls::Region &r : slot.instrument->regions) {
+        if (slot.patch.sf2 != nullptr) {
+            slot.owner->start_voices(*slot.patch.source.sf2, *slot.patch.sf2, channel, key,
+                                     velocity);
+            return FLUID_OK;
+        }
+        const bool velocity_ranges = slot.patch.source.dls->velocity_ranges;
+        for (const dls::Region &r : slot.patch.dls->regions) {
             if (key < r.key_low || key > r.key_high) {
                 continue;
             }
@@ -356,8 +426,9 @@ fluid_sample_t *Synth::sample(const dls::Collection *collection, uint32_t wave)
 void Synth::start_voice(const Slot &slot, const dls::Region &region, int channel, int key,
                         int velocity)
 {
-    const dls::Wave &wave = slot.collection->waves[region.wave];
-    fluid_sample_t *s = sample(slot.collection, region.wave);
+    const dls::Collection *collection = slot.patch.source.dls;
+    const dls::Wave &wave = collection->waves[region.wave];
+    fluid_sample_t *s = sample(collection, region.wave);
     if (s == nullptr || !wave.frames) {
         return;
     }
@@ -381,7 +452,7 @@ void Synth::start_voice(const Slot &slot, const dls::Region &region, int channel
         fluid_voice_gen_set(voice, GEN_SAMPLEMODE, 0);
     }
     static const std::vector<dls::Connection> none;
-    const dls::Instrument &ins = *slot.instrument;
+    const dls::Instrument &ins = *slot.patch.dls;
     apply_articulation(voice, m_mod,
                        region.has_articulation        ? region.articulation
                                : ins.has_articulation ? ins.articulation
@@ -389,14 +460,127 @@ void Synth::start_voice(const Slot &slot, const dls::Region &region, int channel
     fluid_synth_start_voice(m_synth, voice);
 }
 
-int Synth::add_instrument(const dls::Collection *collection, const dls::Instrument *instrument)
+fluid_sample_t *Synth::sample(const sf2::Font *font, uint32_t index)
+{
+    const auto key = std::make_pair(font, index);
+    const auto it = m_sf2_samples.find(key);
+    if (it != m_sf2_samples.end()) {
+        return it->second;
+    }
+    const sf2::Sample &h = font->samples[index];
+    fluid_sample_t *s = new_fluid_sample();
+    const unsigned int frames = h.end - h.start;
+    // The data of the font, padded with silence at both ends, is shared, not copied
+    short *data = const_cast<short *>(font->data.data() + sf2::PADDING + h.start);
+    if (fluid_sample_set_sound_data(s, data, nullptr, frames, h.rate, 0) != FLUID_OK
+        && fluid_sample_set_sound_data(s, data, nullptr, frames, h.rate, 1) != FLUID_OK) {
+        delete_fluid_sample(s);
+        s = nullptr;
+    }
+    if (s != nullptr) {
+        // An invalid loop of the file: the whole sample
+        if (h.loop_start >= h.start && h.loop_start < h.loop_end && h.loop_end <= h.end) {
+            fluid_sample_set_loop(s, h.loop_start - h.start, h.loop_end - h.start);
+        } else {
+            fluid_sample_set_loop(s, 0, frames);
+        }
+        fluid_sample_set_pitch(s, h.pitch, h.correction);
+        // Level of the loop, as the SoundFont loader: voices stop below the noise floor
+        fluid_voice_optimize_sample(s);
+    }
+    m_sf2_samples[key] = s;
+    return s;
+}
+
+void Synth::start_voices(const sf2::Font &font, const sf2::Preset &preset, int channel, int key,
+                         int velocity)
+{
+    for (const sf2::Zone &pz : preset.zones) {
+        if (!pz.covers(key, velocity)) {
+            continue;
+        }
+        const sf2::Instrument &instrument = font.instruments[pz.target];
+        for (const sf2::Zone &iz : instrument.zones) {
+            if (!iz.covers(key, velocity) || !font.samples[iz.target].playable) {
+                continue;
+            }
+            fluid_sample_t *s = sample(&font, iz.target);
+            if (s == nullptr) {
+                continue;
+            }
+            fluid_voice_t *voice = fluid_synth_alloc_voice(m_synth, s, channel, key, velocity);
+            if (voice == nullptr) {
+                return;
+            }
+            // Instrument level: absolute values, the zone over the global zone
+            for (const sf2::Generator &g : instrument.global.generators) {
+                fluid_voice_gen_set(voice, g.type, sf2_gen_value(g));
+            }
+            for (const sf2::Generator &g : iz.generators) {
+                fluid_voice_gen_set(voice, g.type, sf2_gen_value(g));
+            }
+            /* The SoundFont defaults that the synth leaves out for DLS (see open()), then the
+               instrument modulators over them, then the preset ones added */
+            fluid_mod_set_source1(m_mod, 1,
+                                  FLUID_MOD_CC | FLUID_MOD_UNIPOLAR | FLUID_MOD_LINEAR
+                                          | FLUID_MOD_POSITIVE);
+            fluid_mod_set_source2(m_mod, FLUID_MOD_NONE, 0);
+            fluid_mod_set_dest(m_mod, GEN_VIBLFOTOPITCH);
+            fluid_mod_set_amount(m_mod, 50.0);
+            fluid_voice_add_mod(voice, m_mod, FLUID_VOICE_DEFAULT);
+            fluid_mod_set_source1(m_mod, FLUID_MOD_VELOCITY,
+                                  FLUID_MOD_GC | FLUID_MOD_LINEAR | FLUID_MOD_UNIPOLAR
+                                          | FLUID_MOD_NEGATIVE);
+            fluid_mod_set_source2(m_mod, FLUID_MOD_VELOCITY,
+                                  FLUID_MOD_GC | FLUID_MOD_SWITCH | FLUID_MOD_UNIPOLAR
+                                          | FLUID_MOD_POSITIVE);
+            fluid_mod_set_dest(m_mod, GEN_FILTERFC);
+            fluid_mod_set_amount(m_mod, -2400.0);
+            fluid_voice_add_mod(voice, m_mod, FLUID_VOICE_DEFAULT);
+            for (const sf2::Modulator &m : instrument.global.modulators) {
+                add_sf2_mod(voice, m_mod, m, FLUID_VOICE_OVERWRITE);
+            }
+            for (const sf2::Modulator &m : iz.modulators) {
+                add_sf2_mod(voice, m_mod, m, FLUID_VOICE_OVERWRITE);
+            }
+            for (const sf2::Modulator &m : pz.modulators) {
+                add_sf2_mod(voice, m_mod, m, FLUID_VOICE_ADD);
+            }
+            for (const sf2::Modulator &m : preset.global.modulators) {
+                const bool overridden =
+                        std::any_of(pz.modulators.begin(), pz.modulators.end(),
+                                    [&](const sf2::Modulator &o) { return o.same_as(m); });
+                if (!overridden) {
+                    add_sf2_mod(voice, m_mod, m, FLUID_VOICE_ADD);
+                }
+            }
+            // Preset level: added to the instrument values, the zone over the global zone
+            for (const sf2::Generator &g : pz.generators) {
+                if (preset_additive(g.type)) {
+                    fluid_voice_gen_incr(voice, g.type, sf2_gen_value(g));
+                }
+            }
+            for (const sf2::Generator &g : preset.global.generators) {
+                const bool overridden =
+                        std::any_of(pz.generators.begin(), pz.generators.end(),
+                                    [&](const sf2::Generator &o) { return o.type == g.type; });
+                if (!overridden && preset_additive(g.type)) {
+                    fluid_voice_gen_incr(voice, g.type, sf2_gen_value(g));
+                }
+            }
+            fluid_synth_start_voice(m_synth, voice);
+        }
+    }
+}
+
+int Synth::add_instrument(const Patch &patch)
 {
     for (size_t i = 0; i < m_slots.size(); ++i) {
-        if (m_slots[i].collection == collection && m_slots[i].instrument == instrument) {
+        if (m_slots[i].patch == patch) {
             return int(i);
         }
     }
-    m_slots.push_back({ this, collection, instrument, nullptr });
+    m_slots.push_back({ this, patch, nullptr });
     return int(m_slots.size() - 1);
 }
 

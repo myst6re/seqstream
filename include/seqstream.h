@@ -50,8 +50,10 @@ enum class Format {
 Format probe(const void *header, size_t size);
 
 /*
- * What a song needs besides itself (DLS, SF2, akaoi, psflib).
+ * What a song needs besides itself: instruments (DLS, SoundFont 2), akaoi, psflib.
  * Read-only once loaded: shared by several streams and threads.
+ * SoundFonts: bank 128 holds the drum kits; compressed ones (SF3) are refused, ROM samples
+ * (EMU and AWE synths) are skipped.
  */
 class Bank
 {
@@ -66,11 +68,7 @@ public:
     static std::shared_ptr<const Bank> open_system_gm(std::string *error = nullptr);
 };
 
-/*
- * Called when a song refers to a bank: the DLS reference of a segment, the akaoi of an akaom,
- * a _lib tag of a minipsf, or the GM collection (empty name), searched for the instruments
- * missing from their collection.
- */
+// Called when a song refers to a bank by name: the DLS collection of a segment
 using BankResolver =
         std::function<std::shared_ptr<const Bank>(Format format, const std::string &name)>;
 
@@ -78,9 +76,10 @@ struct Config
 {
     /* 0: native rate (44100), else resampled; AKAO and PSF: native only (44100, PSF2 48000) */
     int sample_rate = 0;
-    /* Collection of the instruments without a reference, before the GM one. The Microsoft
-       synth of FF8 plays them from FF8.dls */
-    std::shared_ptr<const Bank> default_bank;
+    /* Banks in priority order (DLS or SoundFont), for the instruments without a reference and
+       those missing from their collection: the first bank that has an instrument plays it. The
+       Microsoft synth of FF8 plays FF8.dls, then gm.dls */
+    std::vector<std::shared_ptr<const Bank>> banks;
     BankResolver resolver;
     /* Plays of the loop before the fade out, 0: no loop, -1: forever. AKAO and PSF: the length
        of their tags, -1: forever */
@@ -92,6 +91,7 @@ struct Config
     bool reverb = true;
 };
 
+// Lengths and loop points at the tempo of the song: set_tempo() does not change them
 struct Info
 {
     Format format = Format::Unknown;
@@ -129,6 +129,15 @@ public:
     virtual bool seek(int64_t sample) noexcept = 0;
     virtual int64_t tell() const = 0;
     virtual int loops_done() const = 0;
+
+    /*
+     * Speed of the song, the pitch does not change: 1 normal, 2 twice as fast. Reached over
+     * transition_ms (0: at once), kept when seek() goes back to the start. From 1/128 to 8; AKAO:
+     * from 0.5 to 1.99, rounded to the steps of the driver. False out of range and for PSF songs.
+     */
+    virtual bool set_tempo(double ratio, int transition_ms = 0) noexcept = 0;
+    // Current value: moves during a transition, and with render() for AKAO
+    virtual double tempo() const = 0;
 };
 
 } // namespace seqstream

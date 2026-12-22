@@ -20,7 +20,7 @@
 
 #include "seqstream.h"
 
-#include "dls.h"
+#include "instruments.h"
 #include "library_stream.h"
 #include "segment.h"
 #include "segment_player.h"
@@ -99,12 +99,23 @@ public:
     dls::Collection collection;
 };
 
-const dls::Collection *collection_of(const std::shared_ptr<const Bank> &bank)
+class Sf2Bank : public Bank
 {
-    if (bank == nullptr || bank->format() != Format::Dls) {
-        return nullptr;
+public:
+    Format format() const override { return Format::Sf2; }
+    sf2::Font font;
+};
+
+// Instruments of a DLS or SoundFont bank, empty for the other ones
+Source source_of(const std::shared_ptr<const Bank> &bank)
+{
+    Source source;
+    if (bank != nullptr && bank->format() == Format::Dls) {
+        source.dls = &static_cast<const DlsBank *>(bank.get())->collection;
+    } else if (bank != nullptr && bank->format() == Format::Sf2) {
+        source.sf2 = &static_cast<const Sf2Bank *>(bank.get())->font;
     }
-    return &static_cast<const DlsBank *>(bank.get())->collection;
+    return source;
 }
 
 class SegmentStream : public Stream
@@ -129,6 +140,11 @@ public:
     }
     int64_t tell() const override { return m_player.position(); }
     int loops_done() const override { return m_player.loops_done(); }
+    bool set_tempo(double ratio, int transition_ms) noexcept override
+    {
+        return m_player.set_tempo(ratio, transition_ms);
+    }
+    double tempo() const override { return m_player.tempo(); }
 
     bool open(Format format, std::vector<uint8_t> data, const Config &config, std::string &error)
     {
@@ -139,35 +155,26 @@ public:
         if (!loaded) {
             return false;
         }
-        // Named collections, the default one, then the GM one for the missing instruments
-        std::vector<const dls::Collection *> collections;
+        // Named collections, then the banks of the configuration (kept alive by the stream)
+        std::vector<Source> references, banks;
         for (const std::string &name : segment.references) {
             std::shared_ptr<const Bank> bank =
                     config.resolver != nullptr ? config.resolver(Format::Dls, name) : nullptr;
-            if (collection_of(bank) == nullptr) {
-                bank = nullptr;
-            }
-            collections.push_back(collection_of(bank));
-            if (bank != nullptr) {
+            references.push_back(source_of(bank));
+            if (references.back()) {
                 m_banks.push_back(std::move(bank));
             }
         }
-        std::shared_ptr<const Bank> gm =
-                config.resolver != nullptr ? config.resolver(Format::Dls, std::string()) : nullptr;
-        if (collection_of(gm) == nullptr) {
-            gm = nullptr;
+        for (const std::shared_ptr<const Bank> &bank : config.banks) {
+            const Source source = source_of(bank);
+            if (source) {
+                banks.push_back(source);
+                m_banks.push_back(bank);
+            }
         }
-        const dls::Collection *default_bank = collection_of(config.default_bank);
-        if (gm == nullptr && default_bank == nullptr && m_banks.empty() && !segment.bands.empty()) {
+        if (m_banks.empty() && !segment.bands.empty()) {
             error = "no instrument bank for the segment";
             return false;
-        }
-        const dls::Collection *gm_bank = collection_of(gm);
-        if (gm != nullptr) {
-            m_banks.push_back(std::move(gm));
-        }
-        if (default_bank != nullptr) {
-            m_banks.push_back(config.default_bank);
         }
 
         PlayerConfig pc;
@@ -175,7 +182,7 @@ public:
         pc.loop_count = config.loop_count;
         pc.fade_seconds = config.fade_seconds;
         pc.reverb = config.reverb;
-        if (!m_player.open(std::move(segment), collections, default_bank, gm_bank, pc, error)) {
+        if (!m_player.open(std::move(segment), references, banks, pc, error)) {
             return false;
         }
         m_info.format = format;
@@ -235,17 +242,26 @@ std::shared_ptr<const Bank> Bank::open(std::vector<uint8_t> data, std::string *e
             set_error(error, "bank too large");
             return nullptr;
         }
-        if (probe(data.data(), data.size()) != Format::Dls) {
-            set_error(error, "only DLS banks are supported");
-            return nullptr;
-        }
-        auto bank = std::make_shared<DlsBank>();
+        const Format format = probe(data.data(), data.size());
         std::string message;
-        if (!bank->collection.load(data.data(), data.size(), message)) {
-            set_error(error, message);
-            return nullptr;
+        if (format == Format::Dls) {
+            auto bank = std::make_shared<DlsBank>();
+            if (!bank->collection.load(data.data(), data.size(), message)) {
+                set_error(error, message);
+                return nullptr;
+            }
+            return bank;
         }
-        return bank;
+        if (format == Format::Sf2) {
+            auto bank = std::make_shared<Sf2Bank>();
+            if (!bank->font.load(data.data(), data.size(), message)) {
+                set_error(error, message);
+                return nullptr;
+            }
+            return bank;
+        }
+        set_error(error, "only DLS and SoundFont banks are supported");
+        return nullptr;
     } catch (const std::bad_alloc &) {
         set_error(error, "out of memory");
         return nullptr;

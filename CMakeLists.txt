@@ -54,6 +54,7 @@ add_library(seqstream
     src/library_stream.cpp
     src/reverb.cpp
     src/seqstream.cpp
+    src/sf2.cpp
     src/synth.cpp
 )
 target_include_directories(seqstream

@@ -63,8 +63,9 @@ void header(FILE *f, int rate, uint32_t frames)
 int main(int argc, char **argv)
 {
     seqstream::Config config;
-    std::string song, out, bank_path, gm_path, error;
-    double seconds_max = 3600.0;
+    std::string song, out, dls_path, bios_path, error;
+    std::vector<std::string> bank_paths;
+    double seconds_max = 3600.0, tempo = 1.0;
 
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -72,10 +73,13 @@ int main(int argc, char **argv)
         if (a == "-noreverb") {
             config.reverb = false;
         } else if (value != nullptr && a == "-dls") {
-            bank_path = value;
+            dls_path = value;
             ++i;
-        } else if (value != nullptr && a == "-gm") {
-            gm_path = value;
+        } else if (value != nullptr && a == "-bank") {
+            bank_paths.push_back(value);
+            ++i;
+        } else if (value != nullptr && a == "-bios") {
+            bios_path = value;
             ++i;
         } else if (value != nullptr && a == "-loops") {
             config.loop_count = atoi(value);
@@ -85,6 +89,9 @@ int main(int argc, char **argv)
             ++i;
         } else if (value != nullptr && a == "-rate") {
             config.sample_rate = atoi(value);
+            ++i;
+        } else if (value != nullptr && a == "-tempo") {
+            tempo = atof(value);
             ++i;
         } else if (value != nullptr && a == "-max") {
             seconds_max = atof(value);
@@ -97,36 +104,44 @@ int main(int argc, char **argv)
     }
     if (song.empty() || out.empty()) {
         fprintf(stderr,
-                "usage: seqstream_render [-dls BANK] [-gm BANK] [-loops N] [-fade S] [-rate HZ] "
-                "[-noreverb] "
-                "[-max S] SONG OUT.wav\n");
+                "usage: seqstream_render [-dls BANK] [-bank BANK]... [-bios HEBIOS] [-loops N] "
+                "[-fade S] [-rate HZ] [-tempo RATIO] [-noreverb] [-max S] SONG OUT.wav\n");
         return 2;
     }
 
-    std::shared_ptr<const seqstream::Bank> bank, gm;
-    if (!bank_path.empty()) {
-        bank = seqstream::Bank::open(bank_path, &error);
+    if (!bios_path.empty() && !seqstream::set_psf_bios(bios_path, &error)) {
+        fprintf(stderr, "bios: %s\n", error.c_str());
+        return 1;
+    }
+
+    /* -dls: the collection of the segment references, and the first bank; -bank: the next ones,
+       in priority order (DLS or SoundFont) */
+    std::shared_ptr<const seqstream::Bank> dls;
+    if (!dls_path.empty()) {
+        dls = seqstream::Bank::open(dls_path, &error);
+        if (dls == nullptr) {
+            fprintf(stderr, "%s: %s\n", dls_path.c_str(), error.c_str());
+            return 1;
+        }
+        config.banks.push_back(dls);
+    }
+    for (const std::string &path : bank_paths) {
+        std::shared_ptr<const seqstream::Bank> bank = seqstream::Bank::open(path, &error);
         if (bank == nullptr) {
-            fprintf(stderr, "bank: %s\n", error.c_str());
+            fprintf(stderr, "%s: %s\n", path.c_str(), error.c_str());
             return 1;
         }
+        config.banks.push_back(std::move(bank));
     }
-    if (!gm_path.empty()) {
-        gm = seqstream::Bank::open(gm_path, &error);
-        if (gm == nullptr) {
-            fprintf(stderr, "gm: %s\n", error.c_str());
-            return 1;
-        }
-    }
-    // Named and unnamed collections: the -dls bank; missing instruments: the -gm bank
-    config.default_bank = bank;
-    config.resolver = [&](seqstream::Format, const std::string &name) {
-        return name.empty() ? gm : bank;
-    };
+    config.resolver = [&](seqstream::Format, const std::string &) { return dls; };
 
     std::unique_ptr<seqstream::Stream> stream = seqstream::Stream::open(song, config, &error);
     if (stream == nullptr) {
         fprintf(stderr, "%s: %s\n", song.c_str(), error.c_str());
+        return 1;
+    }
+    if (tempo != 1.0 && !stream->set_tempo(tempo)) {
+        fprintf(stderr, "%s: cannot play at tempo %g\n", song.c_str(), tempo);
         return 1;
     }
     const seqstream::Info &info = stream->info();

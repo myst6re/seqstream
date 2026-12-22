@@ -20,7 +20,7 @@
 
 #pragma once
 
-#include "dls.h"
+#include "instruments.h"
 #include "reverb.h"
 
 #include <deque>
@@ -38,7 +38,7 @@ struct _fluid_mod_t;
 
 namespace seqstream {
 
-// FluidSynth instance playing DLS instruments
+// FluidSynth instance playing DLS instruments and SoundFont presets
 class Synth
 {
 public:
@@ -50,7 +50,7 @@ public:
     bool open(int sample_rate, bool reverb, std::string &error);
 
     // Instruments must be added before the first program change
-    int add_instrument(const dls::Collection *collection, const dls::Instrument *instrument);
+    int add_instrument(const Patch &patch);
 
     void program(int channel, int slot); // slot -1: the channel stays silent
     void note_on(int channel, int key, int velocity);
@@ -67,8 +67,7 @@ private:
     struct Slot
     {
         Synth *owner;
-        const dls::Collection *collection;
-        const dls::Instrument *instrument;
+        Patch patch;
         _fluid_preset_t *preset;
     };
 
@@ -79,8 +78,11 @@ private:
                               int velocity);
 
     _fluid_sample_t *sample(const dls::Collection *collection, uint32_t wave);
+    _fluid_sample_t *sample(const sf2::Font *font, uint32_t index);
     void start_voice(const Slot &slot, const dls::Region &region, int channel, int key,
                      int velocity);
+    void start_voices(const sf2::Font &font, const sf2::Preset &preset, int channel, int key,
+                      int velocity);
 
     _fluid_hashtable_t *m_settings = nullptr;
     _fluid_synth_t *m_synth = nullptr;
@@ -92,6 +94,7 @@ private:
     bool m_reverb_on = false;
     Reverb m_reverb;
     std::map<std::pair<const dls::Collection *, uint32_t>, _fluid_sample_t *> m_samples;
+    std::map<std::pair<const sf2::Font *, uint32_t>, _fluid_sample_t *> m_sf2_samples;
 };
 
 } // namespace seqstream

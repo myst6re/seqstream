@@ -113,6 +113,19 @@ public:
     int64_t tell() const override { return m_position; }
     int loops_done() const override { return 0; }
 
+    bool set_tempo(double ratio, int transition_ms) noexcept override
+    {
+        // Steps of the AKAO drivers: 1/128 faster, 1/256 slower. Psf refuses the PSF songs.
+        const double value = std::round((ratio - 1.0) * (ratio < 1.0 ? 256.0 : 128.0));
+        return value >= -128.0 && value <= 127.0 && m_player.set_tempo(int(value), transition_ms);
+    }
+
+    double tempo() const override
+    {
+        const int value = m_player.get_tempo();
+        return 1.0 + value / (value < 0 ? 256.0 : 128.0);
+    }
+
 private:
     Psf m_player;
     Info m_info;
